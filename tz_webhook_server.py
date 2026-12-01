@@ -311,6 +311,18 @@ def set_state(symbol, **kwargs):
              + (f" ({kwargs.get('reason', '')})" if kwargs.get("reason") else ""))
 
 
+def _entry_attempt_text(st):
+    """'short 300 @ $3.4700, requested 09:02:00 ET' for a skipped / timed-out entry."""
+    try:
+        qty = int(st.get("quantity") or 0)
+        px = float(st.get("entry_price") or 0)
+        t = st.get("requested_at")
+        when = (_datetime.fromtimestamp(float(t), NY).strftime("%H:%M:%S") + " ET") if t else "time n/a"
+        return f"short {qty:,} @ ${px:.4f}, requested {when}"
+    except Exception:
+        return "entry details n/a"
+
+
 def _notify_skip(symbol, prev, reason, sim=False):
     """(a) Phone message when an ENTRY is abandoned: the ticker was locating, or its
     entry order was placed but never filled (price check, locate, buying power, no fill)."""
@@ -322,7 +334,7 @@ def _notify_skip(symbol, prev, reason, sim=False):
         if not entering:
             return
         owner = (prev.get("owner") or "?").upper()
-        notify(f"⛔ SKIPPED {owner} {symbol} — {reason[:300]}", sim=sim)
+        notify(f"⛔ SKIPPED {owner} {symbol} — {_entry_attempt_text(prev)} — {reason[:300]}", sim=sim)
     except Exception:
         pass
 
@@ -3049,14 +3061,14 @@ def _notify_entry(A, symbol, qty, fill, sl_pct, source):
         pass
 
 
-def _notify_exit(A, symbol, s, qty, entry, cover, fee, locate, label):
+def _notify_exit(A, symbol, s, qty, entry, cover, fee, locate, label, note=""):
     try:
         if not (entry > 0 and cover > 0 and qty > 0):
             return
         owner = (s.get("owner") or "?").upper()
         net = (entry - cover) * qty - fee - locate
         pct = net / (entry * qty) * 100
-        _DAY["SIM" if A.is_sim else "REAL"].append((owner, symbol, net, pct))
+        _DAY["SIM" if A.is_sim else "REAL"].append((owner, symbol + ("*" if note else ""), net, pct))
         if not TG_TRADES:
             return
         held = ""
@@ -3064,10 +3076,11 @@ def _notify_exit(A, symbol, s, qty, entry, cover, fee, locate, label):
         if fa:
             m = int((time.time() - fa) / 60)
             held = f" | held {m // 60}h{m % 60:02d}m" if m >= 60 else f" | held {m}m"
-        kind = "STOP" if label.startswith("STOP") else "COVER"
+        kind = ("STOP" if label.startswith("STOP") else
+                "MANUAL CLOSE" if label.startswith("CLOSED MANUALLY") else "COVER")
         icon = "✅" if net > 0 else "❌"
         notify(f"{icon} {kind} {owner} {symbol} — {qty:,} @ ${cover:.4f} (in ${entry:.4f}) | "
-               f"{pct:+.1f}% ({'+' if net >= 0 else '-'}${abs(net):,.0f}){held}", sim=A.is_sim)
+               f"{pct:+.1f}% ({'+' if net >= 0 else '-'}${abs(net):,.0f}){held}{note}", sim=A.is_sim)
     except Exception:
         pass
 
@@ -3122,6 +3135,8 @@ def _daily_summary(A):
     open_now = [k for k, v in A.states().items() if v.get("state") in ("ACTIVE", "COVERING")]
     if open_now:
         lines.append(f"Still open: {', '.join(open_now)}")
+    if any(str(r[1]).endswith("*") for r in rows):
+        lines.append("* = closed fully or partly by hand (manual fills included in the P&L)")
     lines.append("(trades the bridge closed today; a restart clears this list)")
     _tg_post("\n".join(lines)) if (TG_TOKEN and TG_CHAT) else None
 
@@ -3157,6 +3172,14 @@ def _log_cover_fill(A, symbol, order_ids, label="COVER DONE — flat"):
                     float(o.get("orderFee") or 0)) for o in os_]
             return [f for f in out if f[0] > 0 and f[1] > 0]
         filled = _fills([o for o in all_orders if o.get("clientOrderId") in set(order_ids or [])])
+        # (1 Dec) include manual covers: all filled buys since the entry filled (one short
+        # per ticker, so they all closed this position). Used when they add up to more.
+        since = _buy_orders_since(all_orders, symbol, A.get_state(symbol).get("filled_at"))
+        every = _fills(since)
+        if sum(f[0] for f in every) > sum(f[0] for f in filled):
+            filled = every
+        manual_q = sum(int(o.get("executed", 0) or 0) for o in since
+                       if not _is_bridge_order(o) and float(o.get("executed", 0) or 0) > 0)
         if not filled:
             # (14 Nov) the order id we tracked may not be the one that filled (stop re-armed /
             # replaced / swapped overnight, cover re-priced). Fall back to EVERY filled buy on
@@ -3179,7 +3202,8 @@ def _log_cover_fill(A, symbol, order_ids, label="COVER DONE — flat"):
         fee = sum(f[2] for f in filled)
         s = A.get_state(symbol)
         entry_fill = float(s.get("entry_fill_price") or s.get("entry_price") or 0)
-        qty = int(s.get("quantity") or ex or 0)
+        qty = int(ex or s.get("quantity") or 0)
+        note = f" | {manual_q:,} of {qty:,} covered by hand" if manual_q else ""
         if A.is_sim:
             locate_cost = float(s.get("phantom_locate_cost") or 0)
         else:
@@ -3193,10 +3217,11 @@ def _log_cover_fill(A, symbol, order_ids, label="COVER DONE — flat"):
                    outcome='COVER_FILLED', trade_outcome=trade_oc, cover_fill_price=cover_fill,
                    realized_pnl_pct=pnl_pct,
                    notes=f"{A.name} | entry_fill=${entry_fill:.4f} cover_fill=${cover_fill:.4f} "
-                         f"fee=${fee:.2f} locate=${locate_cost:.2f} orders={len(filled)}")
-        _notify_exit(A, symbol, s, qty, entry_fill, cover_fill, fee, locate_cost, label)
-        log.info(f"{A.tag(symbol)} {label} @ avg ${cover_fill:.4f}"
-                 + (f" | pnl={pnl_pct:.2f}%" if pnl_pct is not None else ""))
+                         f"fee=${fee:.2f} locate=${locate_cost:.2f} orders={len(filled)}"
+                         + (f" manual_qty={manual_q}" if manual_q else ""))
+        _notify_exit(A, symbol, s, qty, entry_fill, cover_fill, fee, locate_cost, label, note)
+        log.info(f"{A.tag(symbol)} {label} @ avg ${cover_fill:.4f} | {qty}sh"
+                 + (f" | pnl={pnl_pct:.2f}%" if pnl_pct is not None else "") + note)
     except Exception as e:
         log.warning(f"{A.tag(symbol)} cover fill logging failed: {e}")
 
@@ -3257,6 +3282,7 @@ def _trim_worker(A, symbol, qty, qc_price, strategy):
         handle_cover(A, symbol, qc_price, strategy)
         return
     keep = have - qty
+    A.set_state(symbol, trimming=time.time())   # partial-cover check: this one is ours
     log.info(f"{A.tag(symbol)} TRIM {qty} of {have}sh (keep {keep}) | qc_price=${qc_price}")
     if not _cancel_and_wait(A, symbol):          # stop must go before the partial buy
         log.warning(f"{A.tag(symbol)} TRIM aborted — orders would not cancel; re-arming stop")
@@ -3550,6 +3576,208 @@ def _marks(A):
 STOP_FILL_MIN_AGE_S = 60
 
 
+def _is_bridge_order(o):
+    """True for orders the bridge placed (QC_ / SIM_ entries+covers, SL_ stops)."""
+    cid = str(o.get("clientOrderId") or "")
+    return cid.startswith(("QC_", "SIM_", "SL_"))
+
+
+# (1 Dec) manual interventions. The TZ app can take a while to close a fast-moving trade,
+# so the bridge waits before touching the stop.
+# TZ will not take a second closing order while one is working (you have to cancel the
+# stop before covering by hand), so the bridge NEVER places a stop while your own buy
+# order on the ticker is working: it waits until that order has filled or been cancelled.
+PARTIAL_SETTLE_S   = 60    # short count unchanged this long after a manual reduction → new stop
+STOP_MISSING_S     = 120   # broker stop gone (e.g. you cancelled it), position unchanged → re-place
+MANUAL_GAP_S       = 30    # ...and no buy order of yours seen working for this long (re-pricing)
+MANUAL_WARN_S      = 180   # your buy order working this long with no stop → one Telegram reminder
+STOP_CHECK_EVERY_S = 15    # how often the missing-stop check reads the order (API load)
+STOP_REPLACE_TRIES = 3     # give up re-placing after this many failures (stop keeps rejecting)
+
+
+def _place_replacement_stop(A, sym, qty, entry, sl_pct):
+    """Stop for `qty` at the trade's original level. RTH: the usual Stop; outside RTH: a
+    GTC_Plus StopLimit (as the 16:01 re-arm), so it stays valid in every session."""
+    if _is_rth_now():
+        return A.place_stop(sym, qty, entry, sl_pct)
+    trigger, limit = _compute_sl_prices(entry, sl_pct)
+    res = place_stop_order(A.acct_id(), A.headers, sym, qty, trigger, limit_price=limit,
+                           label=f"{A.name}_STOP_REPLACE", tif="GTC_Plus")
+    return res.get("clientOrderId") if res else None
+
+
+def _manual_buys_working(orders):
+    return [o for o in orders if _order_is_cancellable(o) and not _is_bridge_order(o)
+            and str(o.get("side", "")).lower().startswith("buy")]
+
+
+def _check_partial_cover(A, sym, tzq, seen):
+    """TZ is short FEWER shares than the bridge holds for an ACTIVE position and no bridge
+    order is working → shares were covered outside the bridge (by hand, or a partial
+    stop fill). Waits until no buy order of yours is working (MANUAL_GAP_S) and the short
+    count has not changed for PARTIAL_SETTLE_S, then: log + Telegram with the
+    manual fills, quantity := what is still short, and the broker stop is replaced by one
+    sized for the remaining shares (the old one is cancelled: it would over-buy).
+    Returns True while a reduction is pending/handled (the missing-stop check stands aside)."""
+    st = A.get_state(sym)
+    key = (A.name, sym, "partial")            # -> {"q": last short count, "t": when it changed, "t0": first seen}
+    exp = int(st.get("quantity") or 0)
+    if st.get("state") != "ACTIVE" or exp <= 0 or tzq >= exp:
+        seen.pop(key, None)
+        return False
+    if time.time() - float(st.get("trimming") or 0) < 120:
+        return True                              # a TRIM is reducing the position itself
+    now = time.time()
+    p = seen.get(key)
+    if p is None or p["q"] != tzq:
+        if p is None:
+            log.info(f"{A.tag(sym)} PARTIAL COVER seen: short {tzq} (bridge had {exp}) — "
+                     f"waiting {PARTIAL_SETTLE_S}s for it to settle")
+        seen[key] = dict(p or {}, q=tzq, t=now, t0=(p or {}).get("t0", now))
+        return True
+    try:
+        orders = [o for o in _list_orders(A) if str(o.get("symbol", "")).upper() == sym.upper()]
+    except Exception:
+        return True
+    working = [o for o in orders if _order_is_cancellable(o)
+               and str(o.get("side", "")).lower().startswith("buy")]
+    if any(_is_bridge_order(o) and not str(o.get("clientOrderId", "")).startswith("SL_") for o in working):
+        return True                              # a bridge cover/trim is in progress
+    if any(str(o.get("clientOrderId", "")).startswith("SL_") and float(o.get("executed") or 0) > 0
+           for o in working):
+        return True                              # broker stop part-filled and still filling: let it finish
+    if _manual_buys_working(working):
+        p["mt"] = now
+        if now - p["t0"] >= MANUAL_WARN_S and not p.get("told"):
+            p["told"] = True
+            notify(f"⚠️ {(st.get('owner') or '?').upper()} {sym} — {tzq:,} still short with no broker "
+                   f"stop while your buy order works. Stop goes back on once it fills or is cancelled.",
+                   sim=A.is_sim)
+        return True                              # your buy order is still working
+    if now - p["t"] < PARTIAL_SETTLE_S or now - p.get("mt", 0) < MANUAL_GAP_S:
+        return True                              # count / your orders changed recently: still closing
+    seen.pop(key, None)
+    since = _buy_orders_since(orders, sym, st.get("filled_at"))
+    man = [o for o in since if not _is_bridge_order(o) and float(o.get("executed") or 0) > 0]
+    done_before = sum(int(q) for q, _p in (st.get("manual_fills") or []))
+    mq = sum(int(float(o.get("executed") or 0)) for o in man)
+    mavg = (sum(int(float(o.get("executed") or 0)) * float(o.get("priceAvg") or o.get("lastPrice") or 0)
+                for o in man) / mq) if mq else 0.0
+    covered = exp - tzq
+    entry = float(st.get("entry_fill_price") or st.get("entry_price") or 0)
+    who = "by hand" if mq > done_before else "outside the bridge (partial stop fill?)"
+    pnl = f" ({(entry - mavg) / entry * 100:+.1f}%)" if (entry > 0 and mavg > 0) else ""
+    log.warning(f"{A.tag(sym)} PARTIAL COVER {who}: {covered}sh closed"
+                + (f" @ avg ${mavg:.4f}{pnl}" if mavg else "") + f" | {tzq}sh still short — "
+                f"replacing the broker stop for {tzq}sh")
+    A.set_state(sym, quantity=tzq, manual_fills=[(mq, round(mavg, 4))] if mq else [])
+    old = st.get("sl_client_order_id")
+    if old:
+        so = _find_order(A.acct_id(), A.headers, old)
+        if so is not None and _order_is_cancellable(so):
+            cancel_stop_order(A.acct_id(), A.headers, sym, old, f"{A.name}_PARTIAL_STOP_CANCEL")
+    new_sid, stop_txt = None, "no broker stop (disabled)"
+    sl_pct = _sl_pct_of(st)
+    if STOP_LOSS_ENABLED and entry > 0 and sl_pct > 0:
+        new_sid = _place_replacement_stop(A, sym, tzq, entry, sl_pct)
+        trig, _lim = _compute_sl_prices(entry, sl_pct)
+        stop_txt = (f"new stop {tzq:,}sh @ ${trig}" if new_sid
+                    else "⚠️ NEW STOP FAILED — position unprotected")
+        if not new_sid:
+            log.error(f"{A.tag(sym)} PARTIAL COVER: replacement stop failed — {tzq}sh unprotected")
+    A.set_state(sym, sl_client_order_id=new_sid)
+    seen.pop((A.name, sym, "nostop"), None)
+    notify(f"✋ PARTIAL COVER {(st.get('owner') or '?').upper()} {sym} — {covered:,} closed {who}"
+           + (f" @ ${mavg:.4f} (in ${entry:.4f}){pnl}" if mavg else "")
+           + f" | {tzq:,} still short | {stop_txt}", sim=A.is_sim)
+    return True
+
+
+def _check_stop_missing(A, sym, tzq, seen):
+    """ACTIVE short, full size on TZ, but its broker stop is gone (you cancelled it to cover
+    by hand, or TZ rejected/expired it). Telegram once, then — if the position has not
+    changed — re-place the stop after STOP_MISSING_S. Never while your own buy order is
+    working (TZ won't take both): it waits for that order to fill or be cancelled."""
+    if not STOP_LOSS_ENABLED:
+        return
+    hm = _now_et().hour * 60 + _now_et().minute
+    if not (4 * 60 <= hm < 20 * 60) or 15 * 60 + 59 <= hm < 16 * 60 + 4 or hm >= 19 * 60 + 55:
+        return          # night, or the 16:00 Day-stop expiry / 16:01 re-arm and 19:57 swap windows
+    st = A.get_state(sym)
+    if st.get("state") != "ACTIVE" or time.time() - float(st.get("trimming") or 0) < 120:
+        return
+    entry = float(st.get("entry_fill_price") or 0)
+    sl_pct = _sl_pct_of(st)
+    if entry <= 0 or sl_pct <= 0:
+        return
+    key, now = (A.name, sym, "nostop"), time.time()
+    m = seen.get(key)
+    if m and now - m.get("checked", 0) < STOP_CHECK_EVERY_S:
+        return
+    sid = st.get("sl_client_order_id")
+    so = _find_order(A.acct_id(), A.headers, sid) if sid else None
+    if so is not None and _order_is_cancellable(so):
+        seen.pop(key, None)                      # stop is working
+        return
+    if sid and so is None and m is None:
+        seen[key] = {"t0": now, "checked": now, "told": False, "tries": 0, "unseen": True}
+        return                                   # order list may lag: confirm on the next check
+    if m is None or m.get("unseen"):
+        m = {"t0": (m or {}).get("t0", now), "told": False, "tries": 0}
+        seen[key] = m
+    m["checked"] = now
+    if m["tries"] >= STOP_REPLACE_TRIES:
+        return
+    try:
+        orders = [o for o in _list_orders(A) if str(o.get("symbol", "")).upper() == sym.upper()]
+    except Exception:
+        return
+    mine = _manual_buys_working(orders)
+    if any(_is_bridge_order(o) and _order_is_cancellable(o)
+           and str(o.get("side", "")).lower().startswith("buy")
+           and not str(o.get("clientOrderId", "")).startswith("SL_") for o in orders):
+        return                                   # a bridge cover is working
+    if any(str(o.get("clientOrderId", "")).startswith("SL_") and _order_is_cancellable(o)
+           for o in orders):
+        return                                   # some other bridge stop is live (re-arm in flight)
+    wait = STOP_MISSING_S
+    owner = (st.get("owner") or "?").upper()
+    if not m["told"]:
+        m["told"] = True
+        why = (str(so.get("orderStatus") or "gone") if so is not None else "none on record") if sid else "none on record"
+        log.warning(f"{A.tag(sym)} NO BROKER STOP ({why}) on {tzq}sh short — re-placing in "
+                    f"{wait}s unless the position changes")
+        notify(f"⚠️ NO STOP {owner} {sym} — {tzq:,} short, broker stop {why.lower()}. "
+               f"Re-placing it in {wait // 60} min unless you close/reduce first "
+               f"(not while your own buy order is working).", sim=A.is_sim)
+    if mine:                                     # TZ won't take a stop alongside your order
+        m["mt"] = now
+        if now - m["t0"] >= MANUAL_WARN_S and not m.get("told_working"):
+            m["told_working"] = True
+            notify(f"⚠️ {owner} {sym} — {tzq:,} short, no broker stop, your buy order still working "
+                   f"({int(now - m['t0']) // 60} min). Stop goes back on once it fills or is cancelled.",
+                   sim=A.is_sim)
+        return
+    if now - m["t0"] < wait or now - m.get("mt", 0) < MANUAL_GAP_S:
+        return
+    q, pend = tzq, 0
+    new_sid = _place_replacement_stop(A, sym, q, entry, sl_pct)
+    m["tries"] += 1
+    trig, _lim = _compute_sl_prices(entry, sl_pct)
+    if new_sid:
+        A.set_state(sym, sl_client_order_id=new_sid)
+        seen.pop(key, None)
+        log.warning(f"{A.tag(sym)} STOP RE-PLACED after {int(now - m['t0'])}s without one: "
+                    f"{q}sh @ ${trig} | {new_sid}")
+        notify(f"🛡️ STOP RE-PLACED {owner} {sym} — {q:,}sh @ ${trig}"
+               + (f" (your buy for {pend:,} still working)" if pend else ""), sim=A.is_sim)
+    else:
+        log.error(f"{A.tag(sym)} STOP RE-PLACE failed (try {m['tries']}/{STOP_REPLACE_TRIES})")
+        if m["tries"] >= STOP_REPLACE_TRIES:
+            notify(f"🚨 {owner} {sym} — could not re-place the broker stop "
+                   f"({STOP_REPLACE_TRIES} tries). Unprotected apart from the loss guard.", sim=A.is_sim)
+
+
 def _detect_stop_fills(A, active, gone):
     """(e) An ACTIVE short (entry filled) that TZ no longer shows on two checks in a row
     was closed outside the bridge — normally the broker stop. Log it, message at once,
@@ -3562,8 +3790,11 @@ def _detect_stop_fills(A, active, gone):
         if time.time() - float(st.get("filled_at") or 0) < STOP_FILL_MIN_AGE_S:
             gone.pop(key, None)
             continue
-        if _short_qty(_pick_position(rows, sym)) > 0:
+        tzq = _short_qty(_pick_position(rows, sym))
+        if tzq > 0:
             gone.pop(key, None)
+            if not _check_partial_cover(A, sym, tzq, gone):
+                _check_stop_missing(A, sym, tzq, gone)
             continue
         gone[key] = gone.get(key, 0) + 1
         if gone[key] < 2:
@@ -3580,12 +3811,18 @@ def _detect_stop_fills(A, active, gone):
         so = _find_order(A.acct_id(), A.headers, sid) if sid else None
         bought = [o for o in _buy_orders_since(_list_orders(A), sym, st.get("filled_at"))
                   if int(float(o.get("executed") or 0)) > 0]
-        if (so is not None and int(float(so.get("executed") or 0)) > 0) or bought:
-            _log_cover_fill(A, sym, [sid] if sid else [], label="STOP FILLED (bridge check) —")
+        stop_filled = so is not None and int(float(so.get("executed") or 0)) > 0
+        manual = bool(bought) and not stop_filled and all(not _is_bridge_order(o) for o in bought)
+        if manual:
+            label, why = "CLOSED MANUALLY (outside the bridge) —", "closed manually"
+        else:
+            label, why = "STOP FILLED (bridge check) —", "stop filled (bridge check)"
+        if stop_filled or bought:
+            _log_cover_fill(A, sym, [sid] if sid else [], label=label)
         else:
             notify(f"❓ {(st.get('owner') or '?').upper()} {sym} — TZ shows no short any more and "
-                   f"the broker stop did not fill (closed manually?). Marked flat.", sim=A.is_sim)
-        A.set_state(sym, state="FLAT", reason="stop filled (bridge check)", owner=None,
+                   f"no buy fill was found (closed outside TZ's order list?). Marked flat.", sim=A.is_sim)
+        A.set_state(sym, state="FLAT", reason=why, owner=None,
                     carried=False, sl_client_order_id=None)
 
 
@@ -4159,7 +4396,8 @@ def webhook():
         # the LOSS GUARD's stop-fill check treat a still-unfilled entry as filled and
         # cancel it (AIMD / CLRO re-entries, 16 Nov 2026).
         set_state(symbol, state="LOCATING", entry_price=price, quantity=quantity, cycle=cycle, sl_pct=sl_pct, owner=strategy,
-                  entry_fill_price=0, filled_at=None, sl_client_order_id=None, loss_guard=False, carried=False)
+                  entry_fill_price=0, filled_at=None, sl_client_order_id=None, loss_guard=False, carried=False,
+                  requested_at=time.time(), manual_fills=None, trimming=None)
         threading.Thread(target=locate_and_short, args=(symbol, quantity, price), daemon=True).start()
         log.info(f"[{symbol}] Locate thread launched — returning 200 immediately")
         return jsonify({"status": "ok", "action": "SHORT", "symbol": symbol, "state": "LOCATING"}), 200
@@ -4286,7 +4524,8 @@ def sim_webhook():
             return jsonify({"error": "quantity and price required for SHORT"}), 400
 
         sim_set_state(symbol, state="LOCATING", entry_price=price, quantity=quantity, cycle=cycle, sl_pct=sl_pct, owner=strategy,
-                      entry_fill_price=0, filled_at=None, sl_client_order_id=None, loss_guard=False, carried=False)
+                      entry_fill_price=0, filled_at=None, sl_client_order_id=None, loss_guard=False, carried=False,
+                      requested_at=time.time(), manual_fills=None, trimming=None)
         threading.Thread(
             target=locate_and_short_sim, args=(symbol, quantity, price), daemon=True
         ).start()
