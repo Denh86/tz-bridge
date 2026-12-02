@@ -55,7 +55,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from locate_logger import log_locate, log_rename
+from locate_logger import log_locate, log_rename, log_day_trade, load_day_trades
 
 # ══════════════════════════════════════════════════════════════════════════════
 # CONFIG — adjust these without touching any other code
@@ -3048,6 +3048,26 @@ def _list_positions(A):
 _DAY = {"REAL": [], "SIM": []}     # closed trades today, for the daily summary
 
 
+def _reload_day():
+    """Start-up: reload today's closed trades from the sheet's daytrades tab, so a restart or
+    deploy during the day no longer empties the 20:05 summary (2 Dec 2026). Skipped after
+    20:05 ET (today's summary has gone; tomorrow's must not repeat them)."""
+    try:
+        now = _datetime.now(NY)
+        if (now.hour, now.minute) >= (20, 5):
+            return
+        rows = load_day_trades(now.strftime("%Y-%m-%d"))
+        for acct, owner, sym, net, pct in rows:
+            if acct in _DAY:
+                _DAY[acct].append((owner, sym, net, pct))
+        log.info(f"DAY RELOAD: {len(rows)} closed trade(s) for {now:%Y-%m-%d} restored from the sheet")
+    except Exception as e:
+        log.warning(f"DAY RELOAD failed: {e}")
+
+
+threading.Thread(target=_reload_day, daemon=True).start()
+
+
 def _notify_entry(A, symbol, qty, fill, sl_pct, source):
     if not TG_TRADES:
         return
@@ -3069,6 +3089,8 @@ def _notify_exit(A, symbol, s, qty, entry, cover, fee, locate, label, note=""):
         net = (entry - cover) * qty - fee - locate
         pct = net / (entry * qty) * 100
         _DAY["SIM" if A.is_sim else "REAL"].append((owner, symbol + ("*" if note else ""), net, pct))
+        log_day_trade(_datetime.now(NY).strftime("%Y-%m-%d"), "SIM" if A.is_sim else "REAL",
+                      owner, symbol + ("*" if note else ""), net, pct)
         if not TG_TRADES:
             return
         held = ""
@@ -3137,7 +3159,7 @@ def _daily_summary(A):
         lines.append(f"Still open: {', '.join(open_now)}")
     if any(str(r[1]).endswith("*") for r in rows):
         lines.append("* = closed fully or partly by hand (manual fills included in the P&L)")
-    lines.append("(trades the bridge closed today; a restart clears this list)")
+    lines.append("(trades the bridge closed today; kept across restarts via the daytrades sheet tab)")
     _tg_post("\n".join(lines)) if (TG_TOKEN and TG_CHAT) else None
 
 

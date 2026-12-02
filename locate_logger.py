@@ -44,6 +44,7 @@ log = logging.getLogger("locate_logger")
 SHEET_ID         = (os.getenv("LOCATE_SHEET_ID")  or "").strip()
 SHEET_TAB        = (os.getenv("LOCATE_SHEET_TAB") or "locates").strip()
 RENAMES_TAB      = (os.getenv("RENAMES_SHEET_TAB") or "renames").strip()
+DAYTRADES_TAB    = (os.getenv("DAYTRADES_SHEET_TAB") or "daytrades").strip()
 SA_JSON          = (os.getenv("GOOGLE_SHEETS_SA_JSON") or "").strip()
 
 # Behaviour — tuned for your low-volume reality (~5 events/day)
@@ -79,6 +80,8 @@ RENAMES_HEADERS = [
     "source",
     "notes",
 ]
+
+DAYTRADES_HEADERS = ["date_et", "account", "owner", "symbol", "net_usd", "pnl_pct", "ts_et"]
 
 # ── Internal state ──────────────────────────────────────────────────────
 _queue   = queue.Queue(maxsize=QUEUE_MAX_SIZE)
@@ -139,7 +142,7 @@ def _build_client(tab_name=None, expected_headers=None):
 def _drain_loop():
     # Per-tab worksheet handles, lazily initialized
     ws_cache = {}
-    tab_headers = {SHEET_TAB: HEADERS, RENAMES_TAB: RENAMES_HEADERS}
+    tab_headers = {SHEET_TAB: HEADERS, RENAMES_TAB: RENAMES_HEADERS, DAYTRADES_TAB: DAYTRADES_HEADERS}
 
     while True:
         # Drain one item to start a batch
@@ -352,3 +355,29 @@ E. Other (expired, cancelled, weird error):
 Skip the SIM path — phantom locates clutter the sheet. If you want them,
 add notes='SIM' so you can filter later.
 """
+
+
+# ── Closed trades of the day (survive a bridge restart/redeploy, for the 20:05 summary) ──
+def log_day_trade(date_et, account, owner, symbol, net, pct):
+    """Enqueue one closed trade to the daytrades tab. Returns immediately."""
+    _start_once()
+    try:
+        _queue.put_nowait((DAYTRADES_TAB, [str(date_et), str(account), str(owner), str(symbol),
+                                           round(float(net), 2), round(float(pct), 3), _et_now()]))
+    except Exception as e:
+        log.warning(f"locate_logger: log_day_trade failed: {e}")
+
+
+def load_day_trades(date_et):
+    """Closed trades logged for date_et (YYYY-MM-DD): list of (account, owner, symbol, net, pct)."""
+    ws = _build_client(DAYTRADES_TAB, DAYTRADES_HEADERS)
+    if ws is None:
+        return []
+    out = []
+    try:
+        for r in ws.get_all_values()[1:]:
+            if len(r) >= 6 and r[0] == str(date_et):
+                out.append((r[1], r[2], r[3], float(r[4]), float(r[5])))
+    except Exception as e:
+        log.warning(f"locate_logger: load_day_trades failed: {e}")
+    return out
