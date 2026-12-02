@@ -55,7 +55,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from locate_logger import log_locate, log_rename, log_day_trade, load_day_trades
+from locate_logger import log_locate, log_rename, log_day_trade, load_day_trades, save_setting, load_setting
 
 # ══════════════════════════════════════════════════════════════════════════════
 # CONFIG — adjust these without touching any other code
@@ -155,11 +155,31 @@ SL_LIMIT_SLACK  = 0.50    # ETH StopLimit limit = trigger x 1.50. A buy limit fi
                           # Env var SL_LIMIT_SLACK overrides (e.g. 0.30) without a code edit.
 SL_LIMIT_SLACK  = float(os.getenv("SL_LIMIT_SLACK", SL_LIMIT_SLACK))
 # (2 Dec 2026) The REAL account rejects a StopLimit whose limit is far above the market
-# ("REJ: Price Check": SMX trigger $4.63 / limit $6.95 with the price at $3.86). The sim
-# accepted 50%. Real ETH stops use this smaller slack; on a Price Check rejection the
-# verify step retries with each smaller slack in SL_PRICECHECK_STEPS.
-SL_LIMIT_SLACK_REAL  = float(os.getenv("SL_LIMIT_SLACK_REAL", "0.10"))
-SL_PRICECHECK_STEPS  = (0.05, 0.02)
+# ("REJ: Price Check": SMX trigger $4.63 / limit $6.95 with the price at $3.86; the sim
+# accepts 50%). TZ publishes no threshold, so the bridge LEARNS it: real ETH stops start
+# at SL_LIMIT_SLACK_REAL; on a Price Check rejection the verify step steps the slack down
+# 10 points at a time (then 5%, 2%) until TZ accepts, and saves the accepted value to the
+# sheet's "settings" tab (key real_sl_limit_slack), which is reloaded at start-up. Once
+# it has settled, set SL_LIMIT_SLACK_REAL to that value and SL_SLACK_LEARN=0.
+SL_LIMIT_SLACK_REAL  = float(os.getenv("SL_LIMIT_SLACK_REAL", "0.50"))
+SL_SLACK_LEARN       = os.getenv("SL_SLACK_LEARN", "1") != "0"
+SL_SLACK_LADDER      = (0.50, 0.40, 0.30, 0.20, 0.10, 0.05, 0.02)
+
+
+def _load_learned_slack():
+    global SL_LIMIT_SLACK_REAL
+    if not SL_SLACK_LEARN:
+        return
+    try:
+        v = load_setting("real_sl_limit_slack")
+        if v not in (None, ""):
+            SL_LIMIT_SLACK_REAL = min(SL_LIMIT_SLACK_REAL, float(v))
+            log.info(f"REAL stop-limit slack {SL_LIMIT_SLACK_REAL:.2f} (learned, from the settings tab)")
+    except Exception as e:
+        log.warning(f"learned slack load failed: {e}")
+
+
+threading.Thread(target=_load_learned_slack, daemon=True).start()
 # Stop type by session: RTH uses Stop (market on trigger), ETH uses StopLimit
 # because TZ doesn't accept market orders outside RTH.
 
@@ -1067,8 +1087,9 @@ def verify_stop_alive(account_id, headers_fn, symbol, stop_client_order_id,
         log.info(f"{prefix} STOP VERIFY: status={status} stopPrice={stop_px} limitPrice={limit_px} text={reason[:80]}")
         if status == "Rejected" and "price check" in reason.lower() and stop_px and \
                 int(float(order.get("orderQuantity") or 0)) > 0:
+            global SL_LIMIT_SLACK_REAL
             qty = int(float(order.get("orderQuantity") or 0)); trig = float(stop_px)
-            for sl in SL_PRICECHECK_STEPS:
+            for sl in SL_SLACK_LADDER:
                 lim = round(trig * (1 + sl), 2)
                 if limit_px and lim >= float(limit_px):
                     continue
@@ -1084,9 +1105,14 @@ def verify_stop_alive(account_id, headers_fn, symbol, stop_client_order_id,
                 st2 = str((o2 or {}).get("orderStatus") or "")
                 if st2 in ("PendingNew", "New", "Submitted", "Accepted", "DoneForDay"):
                     (sim_set_state if is_sim else set_state)(symbol, sl_client_order_id=nid)
+                    if not is_sim and SL_SLACK_LEARN and sl < SL_LIMIT_SLACK_REAL:
+                        SL_LIMIT_SLACK_REAL = sl
+                        save_setting("real_sl_limit_slack", sl, f"{symbol} accepted trigger {trig} limit {lim}")
+                        log.warning(f"REAL stop-limit slack learned: {sl:.2f} (saved)")
                     log.warning(f"{prefix} STOP VERIFY: retry accepted ({st2}) — {nid} limit ${lim}")
                     notify(f"🛡️ {symbol} — broker stop re-placed with a tighter limit "
-                           f"(trigger ${trig}, limit ${lim}) after TZ 'Price Check' reject", sim=is_sim)
+                           f"(trigger ${trig}, limit ${lim} = +{sl:.0%}) after TZ 'Price Check' reject"
+                           + ("" if is_sim else f" | real slack now {SL_LIMIT_SLACK_REAL:.0%}"), sim=is_sim)
                     return
                 log.warning(f"{prefix} STOP VERIFY: retry {nid} is {st2 or 'unknown'} "
                             f"({str((o2 or {}).get('text') or '')[:60]})")

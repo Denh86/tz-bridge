@@ -142,7 +142,8 @@ def _build_client(tab_name=None, expected_headers=None):
 def _drain_loop():
     # Per-tab worksheet handles, lazily initialized
     ws_cache = {}
-    tab_headers = {SHEET_TAB: HEADERS, RENAMES_TAB: RENAMES_HEADERS, DAYTRADES_TAB: DAYTRADES_HEADERS}
+    tab_headers = {SHEET_TAB: HEADERS, RENAMES_TAB: RENAMES_HEADERS, DAYTRADES_TAB: DAYTRADES_HEADERS,
+                   "settings": ["ts_et", "key", "value", "note"]}
 
     while True:
         # Drain one item to start a batch
@@ -381,3 +382,33 @@ def load_day_trades(date_et):
     except Exception as e:
         log.warning(f"locate_logger: load_day_trades failed: {e}")
     return out
+
+
+# ── Learned settings (survive restarts/redeploys), e.g. the real-account stop-limit slack ──
+SETTINGS_TAB = (os.getenv("SETTINGS_SHEET_TAB") or "settings").strip()
+SETTINGS_HEADERS = ["ts_et", "key", "value", "note"]
+
+
+def save_setting(key, value, note=""):
+    """Append key=value (latest row wins on load). Returns immediately."""
+    _start_once()
+    try:
+        _queue.put_nowait((SETTINGS_TAB, [_et_now(), str(key), str(value), str(note)[:200]]))
+    except Exception as e:
+        log.warning(f"locate_logger: save_setting failed: {e}")
+
+
+def load_setting(key, default=None):
+    """Latest saved value for key, or default."""
+    ws = _build_client(SETTINGS_TAB, SETTINGS_HEADERS)
+    if ws is None:
+        return default
+    try:
+        val = default
+        for r in ws.get_all_values()[1:]:
+            if len(r) >= 3 and r[1] == str(key):
+                val = r[2]
+        return val
+    except Exception as e:
+        log.warning(f"locate_logger: load_setting failed: {e}")
+        return default
