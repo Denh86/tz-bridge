@@ -154,6 +154,12 @@ SL_LIMIT_SLACK  = 0.50    # ETH StopLimit limit = trigger x 1.50. A buy limit fi
                           # between the $4.08 trigger and +50%, none came back under +2% for 18 min).
                           # Env var SL_LIMIT_SLACK overrides (e.g. 0.30) without a code edit.
 SL_LIMIT_SLACK  = float(os.getenv("SL_LIMIT_SLACK", SL_LIMIT_SLACK))
+# (2 Dec 2026) The REAL account rejects a StopLimit whose limit is far above the market
+# ("REJ: Price Check": SMX trigger $4.63 / limit $6.95 with the price at $3.86). The sim
+# accepted 50%. Real ETH stops use this smaller slack; on a Price Check rejection the
+# verify step retries with each smaller slack in SL_PRICECHECK_STEPS.
+SL_LIMIT_SLACK_REAL  = float(os.getenv("SL_LIMIT_SLACK_REAL", "0.10"))
+SL_PRICECHECK_STEPS  = (0.05, 0.02)
 # Stop type by session: RTH uses Stop (market on trigger), ETH uses StopLimit
 # because TZ doesn't accept market orders outside RTH.
 
@@ -861,7 +867,7 @@ def _is_rth_now():
     return _t(9, 30) <= now_et < _t(16, 0)
 
 
-def _compute_sl_prices(entry_fill, sl_pct):
+def _compute_sl_prices(entry_fill, sl_pct, slack=None):
     """Given an entry fill price and stop-loss percent (e.g. 0.10), return
     (trigger_price, limit_price) for a short stop order.
 
@@ -870,7 +876,7 @@ def _compute_sl_prices(entry_fill, sl_pct):
     order actually fills in a fast-moving market.
     """
     trigger = round(entry_fill * (1.0 + sl_pct), 2)
-    limit   = round(trigger * (1.0 + SL_LIMIT_SLACK), 2)
+    limit   = round(trigger * (1.0 + (SL_LIMIT_SLACK if slack is None else slack)), 2)
     return trigger, limit
 
 
@@ -987,7 +993,7 @@ def cancel_stop_order(account_id, headers_fn, symbol, stop_client_order_id, labe
 
 def place_real_stop(symbol, quantity, entry_fill, sl_pct):
     """Place a stop order on the REAL account. Returns clientOrderId or None."""
-    trigger, limit = _compute_sl_prices(entry_fill, sl_pct)
+    trigger, limit = _compute_sl_prices(entry_fill, sl_pct, SL_LIMIT_SLACK_REAL)
     use_limit = None if _is_rth_now() else limit
     session   = "RTH (Stop)" if use_limit is None else "ETH (StopLimit)"
     log.info(f"[{symbol}] Placing REAL stop | session={session} | qty={quantity} | "
@@ -1059,9 +1065,37 @@ def verify_stop_alive(account_id, headers_fn, symbol, stop_client_order_id,
         stop_px = order.get("priceStop")
         limit_px = order.get("limitPrice")
         log.info(f"{prefix} STOP VERIFY: status={status} stopPrice={stop_px} limitPrice={limit_px} text={reason[:80]}")
+        if status == "Rejected" and "price check" in reason.lower() and stop_px and \
+                int(float(order.get("orderQuantity") or 0)) > 0:
+            qty = int(float(order.get("orderQuantity") or 0)); trig = float(stop_px)
+            for sl in SL_PRICECHECK_STEPS:
+                lim = round(trig * (1 + sl), 2)
+                if limit_px and lim >= float(limit_px):
+                    continue
+                log.warning(f"{prefix} STOP VERIFY: Price Check reject at limit ${limit_px} — "
+                            f"retrying StopLimit {qty}sh trigger ${trig} limit ${lim} ({sl:.0%} slack)")
+                res = place_stop_order(account_id, headers_fn, symbol, qty, trig, limit_price=lim,
+                                       label="STOP_PRICECHECK_RETRY", tif="GTC_Plus")
+                nid = res.get("clientOrderId") if res else None
+                if not nid:
+                    continue
+                time.sleep(8)
+                o2 = _find_order(account_id, headers_fn, nid)
+                st2 = str((o2 or {}).get("orderStatus") or "")
+                if st2 in ("PendingNew", "New", "Submitted", "Accepted", "DoneForDay"):
+                    (sim_set_state if is_sim else set_state)(symbol, sl_client_order_id=nid)
+                    log.warning(f"{prefix} STOP VERIFY: retry accepted ({st2}) — {nid} limit ${lim}")
+                    notify(f"🛡️ {symbol} — broker stop re-placed with a tighter limit "
+                           f"(trigger ${trig}, limit ${lim}) after TZ 'Price Check' reject", sim=is_sim)
+                    return
+                log.warning(f"{prefix} STOP VERIFY: retry {nid} is {st2 or 'unknown'} "
+                            f"({str((o2 or {}).get('text') or '')[:60]})")
+            limit_px = f"{limit_px} (+ retries)"
         if status in ("Rejected", "Canceled"):
             log.error(f"{prefix} STOP VERIFY: stop {stop_client_order_id} is {status} | "
                       f"reason: {reason} | position is UNPROTECTED — QC-side SL only")
+            notify(f"🚨 {symbol} — broker stop {status}: {reason[:60]}. Position has NO broker stop "
+                   f"(QC stop + loss guard only).", sim=is_sim)
             if is_sim:
                 sim_set_state(symbol, sl_client_order_id=None)
             else:
@@ -3615,6 +3649,8 @@ MANUAL_GAP_S       = 30    # ...and no buy order of yours seen working for this 
 MANUAL_WARN_S      = 180   # your buy order working this long with no stop → one Telegram reminder
 STOP_CHECK_EVERY_S = 15    # how often the missing-stop check reads the order (API load)
 STOP_REPLACE_TRIES = 3     # give up re-placing after this many failures (stop keeps rejecting)
+STOP_REPLACE_DAY_MAX = 3   # at most this many automatic re-places per ticker per day
+_REPLACED_TODAY = {}       # (account, symbol, date) -> re-places done
 
 
 def _place_replacement_stop(A, sym, qty, entry, sl_pct):
@@ -3622,7 +3658,7 @@ def _place_replacement_stop(A, sym, qty, entry, sl_pct):
     GTC_Plus StopLimit (as the 16:01 re-arm), so it stays valid in every session."""
     if _is_rth_now():
         return A.place_stop(sym, qty, entry, sl_pct)
-    trigger, limit = _compute_sl_prices(entry, sl_pct)
+    trigger, limit = _compute_sl_prices(entry, sl_pct, None if A.is_sim else SL_LIMIT_SLACK_REAL)
     res = place_stop_order(A.acct_id(), A.headers, sym, qty, trigger, limit_price=limit,
                            label=f"{A.name}_STOP_REPLACE", tif="GTC_Plus")
     return res.get("clientOrderId") if res else None
@@ -3783,6 +3819,14 @@ def _check_stop_missing(A, sym, tzq, seen):
     if now - m["t0"] < wait or now - m.get("mt", 0) < MANUAL_GAP_S:
         return
     q, pend = tzq, 0
+    dk = (A.name, sym, _now_et().date())
+    if _REPLACED_TODAY.get(dk, 0) >= STOP_REPLACE_DAY_MAX:
+        if not m.get("told_cap"):
+            m["told_cap"] = True
+            notify(f"🚨 {owner} {sym} — broker stop re-placed {STOP_REPLACE_DAY_MAX}x today and still "
+                   f"missing; no more automatic tries. QC stop + loss guard only.", sim=A.is_sim)
+        return
+    _REPLACED_TODAY[dk] = _REPLACED_TODAY.get(dk, 0) + 1
     new_sid = _place_replacement_stop(A, sym, q, entry, sl_pct)
     m["tries"] += 1
     trig, _lim = _compute_sl_prices(entry, sl_pct)
