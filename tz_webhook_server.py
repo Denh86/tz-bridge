@@ -681,6 +681,15 @@ def cancel_all_open_orders(symbol):
     return cancelled
 
 
+def _entry_px(side, limit_price, decimals=2):
+    """Short-sell limits are rounded DOWN to whole cents (never up/nearest), so the
+    0.5% QC buffer can't be rounded away on cheap stocks (UK 4 Dec: 0.6567 -> 0.66).
+    Buy limits keep the old rounding (covers use _cover_px, which rounds up)."""
+    if str(side).lower() == "sell":
+        return _math.floor(float(limit_price) * 100 + 1e-9) / 100
+    return round(limit_price, decimals)
+
+
 def place_order(side, symbol, quantity, limit_price, label="ORDER", decimals=2):
     client_id = f"QC_{side[:1].upper()}_{uuid.uuid4().hex[:8].upper()}"
     side_str = "Sell" if side.lower() == "sell" else "Buy"
@@ -691,7 +700,7 @@ def place_order(side, symbol, quantity, limit_price, label="ORDER", decimals=2):
         "side":          side_str,
         "orderType":     "Limit",
         "securityType":  "Stock",
-        "limitPrice":    round(limit_price, decimals),
+        "limitPrice":    _entry_px(side, limit_price, decimals),
         "timeInForce":   "Day_Plus",
         "route":         "SMART",
     }
@@ -770,7 +779,7 @@ def sim_place_order(side, symbol, quantity, limit_price, label="SIM_ORDER", deci
         "side":          side_str,
         "orderType":     "Limit",
         "securityType":  "Stock",
-        "limitPrice":    round(limit_price, decimals),
+        "limitPrice":    _entry_px(side, limit_price, decimals),
         "timeInForce":   "Day_Plus",
         "route":         "SMART",
     }
